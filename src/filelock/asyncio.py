@@ -7,6 +7,7 @@ import contextlib
 import logging
 import os
 import time
+from concurrent import futures
 from dataclasses import dataclass
 from threading import local
 from typing import TYPE_CHECKING, Any, Callable, NoReturn, cast
@@ -19,7 +20,6 @@ from ._windows import WindowsFileLock
 
 if TYPE_CHECKING:
     import sys
-    from concurrent import futures
     from types import TracebackType
 
     if sys.version_info >= (3, 11):  # pragma: no cover (py311+)
@@ -260,7 +260,14 @@ class BaseAsyncFileLock(BaseFileLock, metaclass=AsyncFileLockMeta):
                 lock_id, lock_filename = id(self), self.lock_file
 
                 _LOGGER.debug("Attempting to release lock %s on %s", lock_id, lock_filename)
-                await self._run_internal_method(self._release)
+                try:
+                    await self._run_internal_method(self._release)
+                except Exception:
+                    # The backend call raised or never ran (its submission to the executor failed), so the lock is
+                    # still held: give back the level taken above, or the lock could never be released again.
+                    if self.is_locked:
+                        self._context.lock_counter += 1
+                    raise
                 self._context.lock_counter = 0
                 _LOGGER.debug("Lock %s released on %s", lock_id, lock_filename)
 
@@ -269,7 +276,7 @@ class BaseAsyncFileLock(BaseFileLock, metaclass=AsyncFileLockMeta):
             await method()
         elif self.run_in_executor:
             loop = self.loop or asyncio.get_running_loop()
-            await loop.run_in_executor(self.executor, method)
+            await _submit_call(loop, self.executor, method)
         else:
             method()
 
@@ -319,6 +326,32 @@ class BaseAsyncFileLock(BaseFileLock, metaclass=AsyncFileLockMeta):
                 loop.run_until_complete(self.release(force=True))
             else:
                 loop.create_task(self.release(force=True))
+
+
+def _submit_call(
+    loop: asyncio.AbstractEventLoop, executor: futures.Executor | None, func: Callable[[], Any]
+) -> asyncio.Future[Any]:
+    # ThreadPoolExecutor can leave a call queued when starting a worker raises; do not run it after submission fails.
+    call: futures.Future[Any] = futures.Future()
+
+    def run() -> Any:
+        if not call.set_running_or_notify_cancel():
+            return None  # the submission raised and withdrew this call before a worker reached it
+        try:
+            result = func()
+        except BaseException as exception:
+            call.set_exception(exception)
+            raise
+        call.set_result(result)
+        return result
+
+    try:
+        return loop.run_in_executor(executor, run)
+    except BaseException:
+        if call.cancel():
+            raise
+        # The worker started before submission raised, so its result must settle the lock state.
+        return asyncio.wrap_future(call, loop=loop)
 
 
 class AsyncSoftFileLock(SoftFileLock, BaseAsyncFileLock):

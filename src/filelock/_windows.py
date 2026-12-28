@@ -18,14 +18,29 @@ if sys.platform == "win32":  # pragma: win32 cover
 
     _GENERIC_READ = 0x80000000
     _GENERIC_WRITE = 0x40000000
+    _SYNCHRONIZE = 0x00100000
+    _DESIRED_ACCESS = _GENERIC_READ | _GENERIC_WRITE | _SYNCHRONIZE
     _FILE_SHARE_READ_WRITE = 0x00000001 | 0x00000002  # read | write; matches os.open (_SH_DENYNO), no delete
-    _OPEN_ALWAYS = 4  # open the file if it exists, create it otherwise
+    _FILE_OPEN_IF = 3  # open the file if it exists, create it otherwise; the NtCreateFile OPEN_ALWAYS
     _FILE_ATTRIBUTE_READONLY = 0x00000001
+    _FILE_ATTRIBUTE_NORMAL = 0x00000080
     _FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
-    _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000  # open the reparse point itself instead of following it
-    _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+    # CreateOptions: keep the handle synchronous (the CRT and msvcrt.locking rely on a maintained file position),
+    # refuse a directory, return at once instead of waiting for an oplock holder to answer the break, and open a
+    # reparse point rather than following it so the check below acts on the link itself.
+    _FILE_SYNCHRONOUS_IO_NONALERT = 0x00000020
+    _FILE_NON_DIRECTORY_FILE = 0x00000040
+    _FILE_COMPLETE_IF_OPLOCKED = 0x00000100
+    _FILE_OPEN_REPARSE_POINT = 0x00200000
+    _CREATE_OPTIONS = (
+        _FILE_SYNCHRONOUS_IO_NONALERT | _FILE_NON_DIRECTORY_FILE | _FILE_COMPLETE_IF_OPLOCKED | _FILE_OPEN_REPARSE_POINT
+    )
+    _OBJ_CASE_INSENSITIVE = 0x00000040  # Win32 name lookups are case-insensitive
     _ERROR_ACCESS_DENIED = 5
     _ERROR_SHARING_VIOLATION = 32
+    _STATUS_SUCCESS = 0x00000000
+    # A success code that comes with a handle: another handle's oplock is breaking and its holder has not answered yet.
+    _STATUS_OPLOCK_BREAK_IN_PROGRESS = 0x00000108
     _OWNER_WRITE = 0o200
     _GROUP_AND_OTHERS = 0o077
     # The DACL os.mkdir(mode=0o700) applies, minus the directory-only inheritance flags: protected (P), so the
@@ -33,12 +48,55 @@ if sys.platform == "win32":  # pragma: win32 cover
     _OWNER_ONLY_SDDL = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)"
     _SDDL_REVISION_1 = 1
 
-    class _SECURITY_ATTRIBUTES(ctypes.Structure):  # noqa: N801  # mirrors the Win32 struct name
+    class _UNICODE_STRING(ctypes.Structure):  # noqa: N801  # mirrors the Win32 struct name
         _fields_ = (
-            ("nLength", wintypes.DWORD),
-            ("lpSecurityDescriptor", wintypes.LPVOID),
-            ("bInheritHandle", wintypes.BOOL),
+            ("Length", wintypes.USHORT),  # byte length, not character count
+            ("MaximumLength", wintypes.USHORT),
+            ("Buffer", wintypes.LPWSTR),
         )
+
+    class _OBJECT_ATTRIBUTES(ctypes.Structure):  # noqa: N801  # mirrors the Win32 struct name
+        _fields_ = (
+            ("Length", wintypes.ULONG),
+            ("RootDirectory", wintypes.HANDLE),
+            ("ObjectName", ctypes.POINTER(_UNICODE_STRING)),
+            ("Attributes", wintypes.ULONG),
+            ("SecurityDescriptor", ctypes.c_void_p),
+            ("SecurityQualityOfService", ctypes.c_void_p),
+        )
+
+    class _IO_STATUS_BLOCK(ctypes.Structure):  # noqa: N801  # mirrors the Win32 struct name
+        _fields_ = (
+            ("Status", ctypes.c_void_p),  # a union of NTSTATUS and PVOID, so it is pointer-sized
+            ("Information", ctypes.c_void_p),
+        )
+
+    _ntdll = ctypes.WinDLL("ntdll")
+    _ntdll.NtCreateFile.restype = wintypes.LONG  # NTSTATUS
+    _ntdll.NtCreateFile.argtypes = [
+        ctypes.POINTER(wintypes.HANDLE),
+        wintypes.DWORD,
+        ctypes.POINTER(_OBJECT_ATTRIBUTES),
+        ctypes.POINTER(_IO_STATUS_BLOCK),
+        ctypes.POINTER(ctypes.c_longlong),  # PLARGE_INTEGER AllocationSize
+        wintypes.ULONG,
+        wintypes.ULONG,
+        wintypes.ULONG,
+        wintypes.ULONG,
+        ctypes.c_void_p,
+        wintypes.ULONG,
+    ]
+    _ntdll.RtlDosPathNameToNtPathName_U_WithStatus.restype = wintypes.LONG  # NTSTATUS
+    _ntdll.RtlDosPathNameToNtPathName_U_WithStatus.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.POINTER(_UNICODE_STRING),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    _ntdll.RtlFreeUnicodeString.restype = None
+    _ntdll.RtlFreeUnicodeString.argtypes = [ctypes.POINTER(_UNICODE_STRING)]
+    _ntdll.RtlNtStatusToDosError.restype = wintypes.ULONG
+    _ntdll.RtlNtStatusToDosError.argtypes = [wintypes.LONG]
 
     _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
     _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
@@ -50,16 +108,6 @@ if sys.platform == "win32":  # pragma: win32 cover
     _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
 
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _kernel32.CreateFileW.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    ]
-    _kernel32.CreateFileW.restype = wintypes.HANDLE
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
 
@@ -90,7 +138,7 @@ if sys.platform == "win32":  # pragma: win32 cover
             # through a check-then-open TOCTOU race.
             fd = _open_non_reparse_fd(self.lock_file, self._context.mode)
             if fd is None:
-                return  # access/sharing contention on open; let the retry loop try again
+                return  # open contention (access/sharing or an unanswered oplock break); let the retry loop try again
             try:
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             except OSError as exception:
@@ -113,13 +161,20 @@ if sys.platform == "win32":  # pragma: win32 cover
         """
         Open *path* for locking while refusing reparse points, bound to the handle actually locked.
 
-        The file is opened with ``FILE_FLAG_OPEN_REPARSE_POINT`` so a symlink or junction planted at the path is not
-        followed, and the reparse decision is read from *that* handle via ``GetFileInformationByHandle`` rather than
-        from a prior pathname query. Reading the held handle closes the check-then-open race: an attacker cannot swap
-        the path between validation and use because both now act on the same handle. Share mode omits delete so a peer
-        cannot unlink or rename the file out from under a live holder, matching ``os.open``'s ``_SH_DENYNO``.
+        The file is opened through ``NtCreateFile`` with ``FILE_OPEN_REPARSE_POINT`` so a symlink or junction planted
+        at the path is not followed, and the reparse decision is read from *that* handle via
+        ``GetFileInformationByHandle`` rather than from a prior pathname query. Reading the held handle closes the
+        check-then-open race: an attacker cannot swap the path between validation and use because both now act on the
+        same handle. Share mode omits delete so a peer cannot unlink or rename the file out from under a live holder,
+        matching ``os.open``'s ``_SH_DENYNO``.
 
-        The flag only guards the final path component; Windows still follows reparse points in intermediate
+        ``NtCreateFile`` is used instead of ``CreateFileW`` for ``FILE_COMPLETE_IF_OPLOCKED``: ``CreateFileW`` waits
+        inside the system call until the holder of an oplock on the file answers its break, so any process able to
+        open the lock file could stall ``acquire(blocking=False)`` and outlast every timeout. With the option the open
+        returns ``STATUS_OPLOCK_BREAK_IN_PROGRESS`` at once, which is reported as contention so the retry loop keeps the
+        caller's deadline.
+
+        The reparse option only guards the final path component; Windows still follows reparse points in intermediate
         directories. This assumes the lock file sits in a lock directory untrusted users cannot modify - a path with
         attacker-controlled parent directories would need component-by-component handle validation.
 
@@ -130,8 +185,8 @@ if sys.platform == "win32":  # pragma: win32 cover
             the entries its directory hands down. Both only take effect when the file is created, not when an existing
             one is opened.
 
-        :returns: a file descriptor owning the opened handle, or ``None`` on a sharing violation or a delete-pending
-            access denial the caller should treat as contention and retry.
+        :returns: a file descriptor owning the opened handle, or ``None`` on a sharing violation, a delete-pending
+            access denial or an oplock break still in progress, which the caller should treat as contention and retry.
 
         :raises OSError: if the path resolves to a reparse point, or the open fails for any other reason, raised with
             its real Windows error code rather than masked as contention.
@@ -139,27 +194,17 @@ if sys.platform == "win32":  # pragma: win32 cover
         """
         # Emit the audit event os.open would, so consumers watching "open" still see the path-level open and can veto.
         sys.audit("open", path, None, os.O_RDWR | os.O_CREAT)
-        flags_and_attributes = _FILE_FLAG_OPEN_REPARSE_POINT
-        if not mode & _OWNER_WRITE:
-            flags_and_attributes |= _FILE_ATTRIBUTE_READONLY
-        security_attributes: _SECURITY_ATTRIBUTES | None = None
-        if not mode & _GROUP_AND_OTHERS:
-            # Same OPEN_ALWAYS open, reparse check and descriptor as any other mode; only a file this open creates gets
-            # the owner-only DACL, an existing one keeps its own.
-            security_attributes = _SECURITY_ATTRIBUTES(
-                ctypes.sizeof(_SECURITY_ATTRIBUTES), _owner_only_descriptor(), False
-            )
-        handle = _kernel32.CreateFileW(
-            path,
-            _GENERIC_READ | _GENERIC_WRITE,
-            _FILE_SHARE_READ_WRITE,
-            None if security_attributes is None else ctypes.addressof(security_attributes),
-            _OPEN_ALWAYS,
-            flags_and_attributes,
-            None,
-        )
-        if handle == _INVALID_HANDLE_VALUE:
-            err = ctypes.get_last_error()
+        # Same OPEN_ALWAYS open, reparse check and descriptor as any other mode; only a file this open creates gets the
+        # owner-only DACL, an existing one keeps its own.
+        handle, status = _nt_open(path, read_only=not mode & _OWNER_WRITE, owner_only=not mode & _GROUP_AND_OTHERS)
+        if status == _STATUS_OPLOCK_BREAK_IN_PROGRESS:
+            # Another handle's oplock is breaking and its holder has not answered; _nt_open already closed the handle.
+            # Waiting here would ignore blocking=False and the timeout, so let the retry loop keep the deadline.
+            return None
+        if status != _STATUS_SUCCESS:
+            # Map the NTSTATUS to the Win32 error CreateFileW reports for it, so contention and failures stay classified
+            # (and raised) exactly as before.
+            err = _ntdll.RtlNtStatusToDosError(status)
             if err in {_ERROR_SHARING_VIOLATION, _ERROR_ACCESS_DENIED}:
                 # Both are contention, not permanent failure. A conflicting share mode reports a sharing violation. A
                 # lock file another holder just unlinked lingers in Windows' delete-pending state, where CreateFileW
@@ -198,6 +243,52 @@ if sys.platform == "win32":  # pragma: win32 cover
         ):  # pragma: no cover  # a constant string converts
             raise ctypes.WinError(ctypes.get_last_error())
         return cast(int, descriptor.value)
+
+    def _nt_open(path: str, *, read_only: bool, owner_only: bool) -> tuple[int, int]:
+        """
+        Open or create *path* for locking through ``NtCreateFile`` and return ``(handle, status)``.
+
+        ``RtlDosPathNameToNtPathName_U_WithStatus`` translates the Win32 path to the NT namespace, handling relative,
+        drive, UNC and extended-length path forms as Win32 itself would, and allocates a buffer that
+        ``RtlFreeUnicodeString`` releases. Without *owner_only* a file this call creates gets no DACL of its own and
+        inherits its directory's ACL. The handle is ``0`` unless the status is ``STATUS_SUCCESS``: one that comes with
+        ``STATUS_OPLOCK_BREAK_IN_PROGRESS`` is closed here, since the file is not ours until the oplock holder answers.
+        """
+        nt_name = _UNICODE_STRING()
+        status = _ntdll.RtlDosPathNameToNtPathName_U_WithStatus(path, ctypes.byref(nt_name), None, None) & 0xFFFFFFFF
+        if status != _STATUS_SUCCESS:
+            return 0, status
+        try:
+            object_attributes = _OBJECT_ATTRIBUTES()
+            object_attributes.Length = ctypes.sizeof(_OBJECT_ATTRIBUTES)
+            object_attributes.ObjectName = ctypes.pointer(nt_name)
+            object_attributes.Attributes = _OBJ_CASE_INSENSITIVE
+            object_attributes.SecurityDescriptor = _owner_only_descriptor() if owner_only else None
+            handle = wintypes.HANDLE()
+            io_status = _IO_STATUS_BLOCK()
+            status = (
+                _ntdll.NtCreateFile(
+                    ctypes.byref(handle),
+                    _DESIRED_ACCESS,
+                    ctypes.byref(object_attributes),
+                    ctypes.byref(io_status),
+                    None,
+                    _FILE_ATTRIBUTE_READONLY if read_only else _FILE_ATTRIBUTE_NORMAL,
+                    _FILE_SHARE_READ_WRITE,
+                    _FILE_OPEN_IF,
+                    _CREATE_OPTIONS,
+                    None,
+                    0,
+                )
+                & 0xFFFFFFFF
+            )
+        finally:
+            _ntdll.RtlFreeUnicodeString(ctypes.byref(nt_name))
+        if status == _STATUS_OPLOCK_BREAK_IN_PROGRESS:
+            _kernel32.CloseHandle(handle)
+        if status != _STATUS_SUCCESS:
+            return 0, status
+        return handle.value or 0, status
 
 else:  # pragma: win32 no cover
 
